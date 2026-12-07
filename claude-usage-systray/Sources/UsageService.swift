@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Security
 import CryptoKit
@@ -281,6 +282,36 @@ func claudeWebAccountMaskedEmail(from text: String) -> String? {
     return "\(email[email.startIndex])***@\(domain)"
 }
 
+/// Admits one usage refresh at a time without letting a refresh that hangs
+/// block every later one: after `stallLimit` a new refresh may replace it, and
+/// the replaced refresh can no longer publish its results.
+struct UsageRefreshGate {
+    let stallLimit: TimeInterval
+    private(set) var currentRefresh: (id: Int, startedAt: Date)?
+    private var lastRefreshID = 0
+
+    init(stallLimit: TimeInterval) { self.stallLimit = stallLimit }
+
+    var isRefreshing: Bool { currentRefresh != nil }
+
+    /// Returns the new refresh's ID, or nil while a healthy refresh is running.
+    mutating func begin(at now: Date) -> Int? {
+        if let currentRefresh, now.timeIntervalSince(currentRefresh.startedAt) < stallLimit {
+            return nil
+        }
+        lastRefreshID += 1
+        currentRefresh = (lastRefreshID, now)
+        return lastRefreshID
+    }
+
+    /// True when `refreshID` is still the current refresh and may publish.
+    mutating func end(_ refreshID: Int) -> Bool {
+        guard currentRefresh?.id == refreshID else { return false }
+        currentRefresh = nil
+        return true
+    }
+}
+
 final class UsageService: ObservableObject {
     static let shared = UsageService()
     @Published private(set) var accountUsages: [AccountUsage] = []
@@ -288,6 +319,22 @@ final class UsageService: ObservableObject {
 
     private var refreshTimer: Timer?
     private let normalInterval: TimeInterval = 3 * 60
+    /// The network is rarely back the instant the Mac wakes.
+    private let refreshDelayAfterWake: TimeInterval = 10
+    private var powerObservers: [NSObjectProtocol] = []
+    private var pendingWakeRefresh: DispatchWorkItem?
+    /// Set from sleep until a full wake. A DarkWake (Power Nap, network or
+    /// Bluetooth wakes while the lid is shut) posts no wake notification, so
+    /// this stays set through it and the timer does not refresh.
+    private var isSystemAsleep = false
+    /// Nobody can see the menu bar while the displays are off.
+    private var areScreensAsleep = false
+    private var isPausedForSleep: Bool { isSystemAsleep || areScreensAsleep }
+    // Wall-clock based on purpose: a refresh started in a brief DarkWake and
+    // frozen by sleep counts as stalled once the Mac is awake again.
+    private var refreshGate = UsageRefreshGate(stallLimit: 5 * 60)
+    /// A refresh asked for while another was running; it runs right after.
+    private var isRefreshQueued = false
     private let rateLimitInterval: TimeInterval = 10 * 60
     private static let snapshotCacheKey = "ClaudeUsageCachedSnapshots"
     private var rateLimitRetryAfter: [UUID: Date] = [:]
@@ -310,20 +357,67 @@ final class UsageService: ObservableObject {
             .max { $0.availableCapacity < $1.availableCapacity }
     }
 
-    func startPolling(accounts: [ClaudeAccount]) { fetchUsage(accounts: accounts); scheduleTimer() }
-    func stopPolling() { refreshTimer?.invalidate(); refreshTimer = nil }
+    func startPolling(accounts: [ClaudeAccount]) {
+        fetchUsage(accounts: accounts)
+        scheduleTimer()
+        observeSleepAndWake()
+    }
+
+    func stopPolling() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        pendingWakeRefresh?.cancel()
+        pendingWakeRefresh = nil
+        powerObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        powerObservers = []
+    }
+
+    /// Usage only matters while someone can look at it: no refreshes while the
+    /// Mac sleeps or its displays are off, and one soon after they come back
+    /// instead of showing pre-sleep numbers until the next timer tick.
+    private func observeSleepAndWake() {
+        guard powerObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        func observe(_ name: Notification.Name, _ handler: @escaping (UsageService) -> Void) {
+            powerObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if let self { handler(self) }
+            })
+        }
+        observe(NSWorkspace.willSleepNotification) { $0.isSystemAsleep = true; $0.pendingWakeRefresh?.cancel() }
+        observe(NSWorkspace.screensDidSleepNotification) { $0.areScreensAsleep = true; $0.pendingWakeRefresh?.cancel() }
+        observe(NSWorkspace.didWakeNotification) { $0.isSystemAsleep = false; $0.refreshSoonAfterWake() }
+        observe(NSWorkspace.screensDidWakeNotification) { $0.areScreensAsleep = false; $0.refreshSoonAfterWake() }
+    }
+
+    /// A wake posts both the system and the display notification; one refresh
+    /// covers both.
+    private func refreshSoonAfterWake() {
+        guard !isPausedForSleep else { return }
+        pendingWakeRefresh?.cancel()
+        let refresh = DispatchWorkItem { [weak self] in
+            guard let self, self.refreshTimer != nil, !self.isPausedForSleep else { return }
+            self.fetchUsage(accounts: SettingsManager.shared.accounts)
+            self.scheduleTimer()
+        }
+        pendingWakeRefresh = refresh
+        DispatchQueue.main.asyncAfter(deadline: .now() + refreshDelayAfterWake, execute: refresh)
+    }
     func clearRateLimit(for accountID: UUID) { rateLimitRetryAfter[accountID] = nil }
 
     private func scheduleTimer() {
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: normalInterval, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, !self.isPausedForSleep else { return }
             self.fetchUsage(accounts: SettingsManager.shared.accounts)
         }
     }
 
     func fetchUsage(accounts: [ClaudeAccount]) {
-        guard !isLoading else { return }
+        guard let refreshID = refreshGate.begin(at: Date()) else {
+            isRefreshQueued = true
+            return
+        }
+        isRefreshQueued = false
         isLoading = true
         let previousSnapshots = Dictionary(uniqueKeysWithValues: accountUsages.map { ($0.id, $0.snapshot) })
         let currentRateLimitRetryAfter = rateLimitRetryAfter
@@ -370,6 +464,9 @@ final class UsageService: ObservableObject {
                 try? await Task.sleep(nanoseconds: 750_000_000)
             }
             await MainActor.run {
+                // A refresh that stalled and was replaced must not overwrite
+                // the newer results or clear the newer refresh's state.
+                guard self.refreshGate.end(refreshID) else { return }
                 self.accountUsages = results
                 for result in results where result.error == nil && result.hasUsageData {
                     self.cachedSnapshots[result.id] = result.snapshot
@@ -381,6 +478,9 @@ final class UsageService: ObservableObject {
                 }
                 self.rateLimitRetryAfter = nextRateLimitRetryAfter
                 self.isLoading = false
+                if self.isRefreshQueued {
+                    self.fetchUsage(accounts: SettingsManager.shared.accounts)
+                }
             }
         }
     }
@@ -409,6 +509,8 @@ final class UsageService: ObservableObject {
             }
             return AccountUsage(account: account, snapshot: UsageSnapshot(fiveHour: response.fiveHour?.asUsagePeriod ?? UsageSnapshot.placeholder.fiveHour, sevenDay: response.sevenDay?.asUsagePeriod ?? UsageSnapshot.placeholder.sevenDay, fable: response.fable ?? response.sevenDaySonnet?.asUsagePeriod, lastUpdated: Date()), error: nil, isStale: false)
         } catch {
+            // Claude Code refreshes expired tokens on disk; read it again next time.
+            if case UsageAPIError.httpStatus(401) = error { cachedTokens[account.id] = nil }
             return staleUsage(for: account, previous: previous, error: error.localizedDescription)
         }
     }
@@ -431,6 +533,7 @@ final class UsageService: ObservableObject {
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        request.timeoutInterval = 30
         let (data, response) = try await urlSession.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard http.statusCode == 200 else {
@@ -447,11 +550,17 @@ private enum WebUsageError: LocalizedError {
     case sessionExpired
     case duplicateLogin(String)
     case httpStatus(Int)
+    case timedOut
+    case webContentTerminated
 
     var errorDescription: String? {
         switch self {
         case .busy:
             return "A web usage refresh is already running."
+        case .timedOut:
+            return "Claude.ai did not answer in time — retrying shortly."
+        case .webContentTerminated:
+            return "The Claude.ai page stopped — retrying shortly."
         case .invalidResponse:
             return "Claude.ai returned an unexpected response."
         case .sessionExpired:
@@ -476,9 +585,18 @@ private struct WebUsageFetchResult {
 private final class WebUsageFetcher: NSObject, WKNavigationDelegate {
     static let shared = WebUsageFetcher()
 
+    /// The longest one account's refresh may take. Without it, a navigation
+    /// that never reports back (the Mac slept mid-load, the network vanished,
+    /// macOS killed the page's process) left `isFetching` set forever, and every
+    /// later refresh of every account failed or never started until a relaunch.
+    static let fetchTimeout: Duration = .seconds(45)
+
     private var continuation: CheckedContinuation<WebUsageFetchResult, Error>?
     private var webView: WKWebView?
     private var isFetching = false
+    /// Identifies the fetch in flight, so a callback that arrives after its
+    /// fetch already ended cannot finish the next one.
+    private var currentFetchID: UUID?
 
     /// Refreshes one account inside that account's own browser profile. Nothing
     /// is read from or written to a store shared with another account, and the
@@ -504,8 +622,17 @@ private final class WebUsageFetcher: NSObject, WKNavigationDelegate {
             throw error
         }
 
+        let fetchID = UUID()
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
+            self.currentFetchID = fetchID
+
+            Task { @MainActor [weak self] in
+                // `Task.sleep(for:)` runs on the continuous clock, so time spent
+                // asleep counts and the timeout fires soon after a wake.
+                try? await Task.sleep(for: Self.fetchTimeout)
+                self?.finish(.failure(WebUsageError.timedOut), fetchID: fetchID)
+            }
 
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = dataStore
@@ -522,14 +649,19 @@ private final class WebUsageFetcher: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
+        guard webView === self.webView else {
+            decisionHandler(.cancel)
+            return
+        }
         if let response = navigationResponse.response as? HTTPURLResponse, response.statusCode != 200 {
             decisionHandler(.cancel)
+            guard let fetchID = currentFetchID else { return }
             if response.statusCode == 401 || response.statusCode == 403 {
-                finish(.failure(WebUsageError.sessionExpired))
+                finish(.failure(WebUsageError.sessionExpired), fetchID: fetchID)
             } else if response.statusCode == 429 {
-                finish(.failure(UsageAPIError.rateLimited))
+                finish(.failure(UsageAPIError.rateLimited), fetchID: fetchID)
             } else {
-                finish(.failure(WebUsageError.httpStatus(response.statusCode)))
+                finish(.failure(WebUsageError.httpStatus(response.statusCode)), fetchID: fetchID)
             }
             return
         }
@@ -537,17 +669,18 @@ private final class WebUsageFetcher: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, let fetchID = currentFetchID else { return }
         webView.evaluateJavaScript("document.body.innerText || document.body.textContent") { result, error in
             if let error {
-                self.finish(.failure(error))
+                self.finish(.failure(error), fetchID: fetchID)
                 return
             }
             guard let text = result as? String, let data = text.data(using: .utf8) else {
-                self.finish(.failure(WebUsageError.invalidResponse))
+                self.finish(.failure(WebUsageError.invalidResponse), fetchID: fetchID)
                 return
             }
             guard let usage = try? JSONDecoder().decode(OAuthUsageResponse.self, from: data) else {
-                self.finish(.failure(WebUsageError.invalidResponse))
+                self.finish(.failure(WebUsageError.invalidResponse), fetchID: fetchID)
                 return
             }
 
@@ -556,13 +689,28 @@ private final class WebUsageFetcher: NSObject, WKNavigationDelegate {
                 self.finish(.success(WebUsageFetchResult(
                     usage: usage,
                     accountFingerprint: accountFingerprint
-                )))
+                )), fetchID: fetchID)
             }
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(.failure(error))
+        guard webView === self.webView, let fetchID = currentFetchID else { return }
+        finish(.failure(error), fetchID: fetchID)
+    }
+
+    /// A load that fails before any response arrives — no network right after
+    /// a wake, DNS not ready yet — is reported here, not in `didFail`.
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, let fetchID = currentFetchID else { return }
+        finish(.failure(error), fetchID: fetchID)
+    }
+
+    /// macOS may kill an idle page's process, for example during a long sleep.
+    /// No other callback follows, so this fetch has to end here.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView, let fetchID = currentFetchID else { return }
+        finish(.failure(WebUsageError.webContentTerminated), fetchID: fetchID)
     }
 
     private func fetchAccountFingerprint(in webView: WKWebView) async -> String? {
@@ -591,9 +739,10 @@ private final class WebUsageFetcher: NSObject, WKNavigationDelegate {
         return claudeWebAccountFingerprint(from: body)
     }
 
-    private func finish(_ result: Result<WebUsageFetchResult, Error>) {
-        guard let continuation else { return }
+    private func finish(_ result: Result<WebUsageFetchResult, Error>, fetchID: UUID) {
+        guard fetchID == currentFetchID, let continuation else { return }
         self.continuation = nil
+        currentFetchID = nil
         isFetching = false
         webView?.navigationDelegate = nil
         webView?.stopLoading()

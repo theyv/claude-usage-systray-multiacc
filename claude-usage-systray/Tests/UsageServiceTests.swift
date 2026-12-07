@@ -444,6 +444,41 @@ final class WebSessionFileStoreTests: XCTestCase {
     }
 }
 
+// MARK: - Refresh gate
+
+final class UsageRefreshGateTests: XCTestCase {
+
+    private let start = Date(timeIntervalSince1970: 1_000_000)
+
+    func testRejectsASecondRefreshWhileTheFirstIsHealthy() {
+        var gate = UsageRefreshGate(stallLimit: 300)
+        XCTAssertNotNil(gate.begin(at: start))
+        XCTAssertNil(gate.begin(at: start.addingTimeInterval(60)))
+        XCTAssertTrue(gate.isRefreshing)
+    }
+
+    func testAllowsANewRefreshOnceTheFirstEnds() throws {
+        var gate = UsageRefreshGate(stallLimit: 300)
+        let first = try XCTUnwrap(gate.begin(at: start))
+        XCTAssertTrue(gate.end(first))
+        XCTAssertFalse(gate.isRefreshing)
+        XCTAssertNotNil(gate.begin(at: start.addingTimeInterval(1)))
+    }
+
+    /// A refresh frozen by sleep must not block refreshing after the Mac wakes.
+    func testAStalledRefreshIsReplacedAndCannotPublish() throws {
+        var gate = UsageRefreshGate(stallLimit: 300)
+        let stalled = try XCTUnwrap(gate.begin(at: start))
+        let replacement = try XCTUnwrap(gate.begin(at: start.addingTimeInterval(8 * 3600)))
+        XCTAssertNotEqual(stalled, replacement)
+
+        XCTAssertFalse(gate.end(stalled), "the replaced refresh must not publish")
+        XCTAssertTrue(gate.isRefreshing, "the replaced refresh must not end the new one")
+        XCTAssertTrue(gate.end(replacement))
+        XCTAssertFalse(gate.isRefreshing)
+    }
+}
+
 // MARK: - calculateUtilization
 
 final class CalculateUtilizationTests: XCTestCase {
